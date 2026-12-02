@@ -7,7 +7,9 @@
 ##
 ##   CL_mean (main analysis)        = sum_{t = adm day}^{adm day + w_i - 1} CL_jt / w_i / no. of cardiologists
 ##   CL_sum  (sensitivity analysis) = sum_{t = adm day}^{adm day + w_i - 1} CL_jt / no. of cardiologists
-##   Cardiologist count is facility j's value for the fiscal year of admission (April start).
+##   Cardiologist count is facility j's value for the fiscal year of admission (April start),
+##   taken directly from the admission dataset (column cardiologist_j). Because the value is
+##   repeated on every admission row, the script checks that it is constant within facility-year.
 ##   EXCLUDE_SELF = TRUE removes the patient themself from the census.
 ##
 ## Within-between decomposition (created for both CL_mean and CL_sum)
@@ -58,11 +60,10 @@ EDGE_DAYS   <- 30L       # number of days from the edge of the study period trea
                          # rule of thumb: around the 90th-95th percentile of LOS (printed in Step 12)
 
 ## Input files (real data)
-## census_population: all heart failure admissions (including cases excluded from the analysis cohort)
+## census_population: all heart failure admissions (including cases excluded from the analysis cohort),
+## with the facility's cardiologist count and cardiology bed count on each row
 INFILE_ADM <- "census_population.csv"
-## number of cardiologists per facility x fiscal year
-INFILE_DOC <- "facility_year_cardiologists.csv"
-OUTFILE         <- sprintf("caseload_census_w%d.csv", W_MAX)  # case-level results
+OUTFILE        <- sprintf("caseload_census_w%d.csv", W_MAX)  # case-level results
 OUTFILE_CENSUS  <- "census_facility_day.csv"                  # facility x day CL_jt (for plots and checks)
 OUTFILE_ISSUES  <- "caseload_data_issues.csv"                 # list of issues to confirm with the data office
 
@@ -72,10 +73,10 @@ OUTFILE_ISSUES  <- "caseload_data_issues.csv"                 # list of issues t
 COLMAP_ADM <- c(fac_id   = "fac_id",      # facility ID
                 pt_id    = "pt_id",       # patient ID (within facility)
                 adm_date = "adm_date",    # admission date
-                dis_date = "dis_date")    # discharge date
-COLMAP_DOC <- c(fac_id   = "fac_id",
-                fy       = "fy",                # fiscal year (April start, e.g. 2021)
-                n_cardio = "cardio_med_dr_j")   # number of cardiologists
+                dis_date = "dis_date",    # discharge date
+                n_cardio = "cardiologist_j",     # number of cardiologists at the facility
+                n_beds   = "cardio_med_bed_j")   # number of cardiology beds (carried to the output;
+                                                 # not used in CL_mean / CL_sum)
 
 stopifnot("DATA_BASIS must be 'discharge' or 'admission'" = DATA_BASIS %in% c("discharge", "admission"))
 
@@ -124,13 +125,21 @@ if (USE_DUMMY) {
   ## rgeom(): random draws from a geometric distribution (dummy LOS here)
   ## pmin(): element-wise minimum
   adm[, dis_date := adm_date + pmin(rgeom(.N, 1 / 18), 120L)]   # LOS 0-120 days
-  ## Store as strings, like the real data (also tests to_idate())
-  adm[, `:=`(adm_date = format(adm_date, "%Y%m%d"), dis_date = format(dis_date, "%Y/%m/%d"))]
+  ## Facility x fiscal year staffing, attached to every admission row as in the real data
   ## CJ(): table of all combinations (facility x fiscal year)
-  doc <- CJ(fac_id = sprintf("F%02d", 1:5), fy = 2021:2024)
-  doc[, n_cardio := as.numeric(sample(5:25, .N, replace = TRUE))]  # as.numeric(): convert to numeric
-  doc[fac_id == "F05" & fy == 2023, n_cardio := 0]                 # example of 0 cardiologists (for testing)
-  doc <- doc[!(fac_id == "F04" & fy == 2024)]                      # example of a missing facility-year (for testing)
+  fac_fy <- CJ(fac_id = sprintf("F%02d", 1:5), fy = 2021:2024)
+  fac_fy[, `:=`(n_cardio = sample(5:25, .N, replace = TRUE),
+                n_beds   = sample(20:60, .N, replace = TRUE))]
+  fac_fy[fac_id == "F05" & fy == 2023, n_cardio := 0L]             # example of 0 cardiologists (for testing)
+  fac_fy[fac_id == "F04" & fy == 2024, n_cardio := NA]             # example of a missing value (for testing)
+  adm[, fy := year(adm_date) - as.integer(month(adm_date) < 4L)]
+  adm[fac_fy, on = .(fac_id, fy), `:=`(n_cardio = i.n_cardio, n_beds = i.n_beds)]
+  adm[, fy := NULL]
+  adm[which(fac_id == "F03")[1:3], n_cardio := 99L]                # example of an inconsistent value (for testing)
+  ## Store everything as strings, like the real data read with colClasses = "character"
+  ## (also tests to_idate() and the numeric conversion)
+  adm[, `:=`(adm_date = format(adm_date, "%Y%m%d"), dis_date = format(dis_date, "%Y/%m/%d"),
+             n_cardio = as.character(n_cardio), n_beds = as.character(n_beds))]
 } else {
   ## fread(): fast reading of CSV etc. (colClasses = "character" reads every column as text)
   ## Reading as text prevents leading zeros in facility/patient IDs from being dropped
@@ -140,29 +149,29 @@ if (USE_DUMMY) {
   setnames(adm, unname(COLMAP_ADM), names(COLMAP_ADM))
   ## with = FALSE: select columns by names given as strings
   adm <- adm[, names(COLMAP_ADM), with = FALSE]
-
-  doc <- fread(INFILE_DOC, colClasses = "character")
-  setnames(doc, unname(COLMAP_DOC), names(COLMAP_DOC))
-  doc <- doc[, names(COLMAP_DOC), with = FALSE]
-  ## `:=`(a = ..., b = ...): add or overwrite several columns at once
-  ## as.integer(): convert to integer
-  ## Why n_cardio is numeric rather than integer:
-  ##   If cardiologist counts are full-time equivalents (e.g. part-timers counted as 0.5,
-  ##   giving 2.5), as.integer() silently truncates the decimals (2.5 -> 2). numeric keeps
-  ##   both whole and decimal values as they are, and since it is only used as a
-  ##   denominator, numeric causes no problems.
-  doc[, `:=`(fac_id = trimws(fac_id), fy = as.integer(fy),
-             n_cardio = as.numeric(n_cardio))]
 }
 
 ## Keep the original strings to distinguish "blank to begin with" from "has a value but cannot be read as a date"
+## `:=`(a = ..., b = ...): add or overwrite several columns at once
 adm[, `:=`(adm_raw = adm_date, dis_raw = dis_date)]
 adm[, `:=`(fac_id = trimws(fac_id), pt_id = trimws(pt_id),
            adm_date = to_idate(adm_date), dis_date = to_idate(dis_date))]
 
-## If the same facility-year appears on 2+ rows of the cardiologist table, the join silently uses one of them
-doc_dup <- doc[, .N, by = .(fac_id, fy)][N > 1]
-if (nrow(doc_dup) > 0) { print(doc_dup); stop("The cardiologist table has multiple rows for the same facility-year") }
+## Convert staffing columns to numbers
+## Why numeric rather than integer:
+##   If cardiologist counts are full-time equivalents (e.g. part-timers counted as 0.5,
+##   giving 2.5), as.integer() silently truncates the decimals (2.5 -> 2). numeric keeps
+##   both whole and decimal values as they are, and since it is only used as a
+##   denominator, numeric causes no problems.
+## Values that are present but not numbers (e.g. "unknown", "10人") become NA; count them so they are not lost silently
+to_num <- function(x, label) {
+  x <- trimws(x)
+  v <- suppressWarnings(as.numeric(x))       # as.numeric(): convert to numeric (non-numbers -> NA)
+  n_bad <- sum(is.na(v) & !is.na(x) & !(x %in% c("", "NA")))
+  if (n_bad > 0) cat(sprintf("  %s: %d non-blank values could not be read as numbers -> NA\n", label, n_bad))
+  v
+}
+adm[, `:=`(n_cardio = to_num(n_cardio, "n_cardio"), n_beds = to_num(n_beds, "n_beds"))]
 
 ## -----------------------------------------------------------------------------
 ## Step 2. Check and clean the data
@@ -334,18 +343,37 @@ stopifnot("NA in census_sum" = adm[, all(!is.na(census_sum))],
 adm[, c("cum_end", "cum_prev", "inc_end", "inc_prev", "start_prev") := NULL]
 
 ## -----------------------------------------------------------------------------
-## Step 7. Join the number of cardiologists for the fiscal year of admission
-##   "Facility-year not in the table (cannot be joined)" and "0 cardiologists" have different
-##   causes, so record them separately.
+## Step 7. Check the number of cardiologists (taken from each admission row)
+##   The facility's count is repeated on every admission row, so within one facility and
+##   fiscal year it should be a single value. Different values within a facility-year usually
+##   mean a data entry or linkage problem, so they are listed for the data office.
+##   "Missing" and "0 cardiologists" have different causes, so they are recorded separately.
 ## -----------------------------------------------------------------------------
 ## year() / month(): extract year / month from a date
 adm[, fy := year(adm_date) - as.integer(month(adm_date) < 4L)]   # fiscal year starting in April
-adm[doc, on = .(fac_id, fy), n_cardio := i.n_cardio]
 
-adm[, doc_status := fcase(is.na(n_cardio), "unmatched",   # facility-year not in the table (or blank)
+## Consistency within facility-year: number of distinct values and number of missing rows
+## uniqueN(..., na.rm = TRUE): number of distinct values ignoring NA
+fy_check <- adm[, .(N = .N,
+                    n_values  = uniqueN(n_cardio, na.rm = TRUE),
+                    n_missing = sum(is.na(n_cardio)),
+                    values    = paste(sort(unique(na.omit(n_cardio))), collapse = "/")),
+                by = .(fac_id, fy)]
+fy_incons <- fy_check[n_values > 1 | (n_missing > 0 & n_missing < N)]
+if (nrow(fy_incons) > 0) {
+  cat("[Step 7] Facility-years whose cardiologist count is not constant (values / missing rows):\n")
+  print(fy_incons)
+  warning("Cardiologist count differs within some facility-years; see ", OUTFILE_ISSUES)
+}
+issues$cardio_inconsistent <- fy_incons[, .(fac_id, pt_id = NA_character_, adm_raw = NA_character_,
+                                            dis_raw = NA_character_,
+                                            issue = sprintf("cardiologists_inconsistent_fy%d_values_%s_missing%d",
+                                                            fy, values, n_missing))]
+
+adm[, doc_status := fcase(is.na(n_cardio), "missing",     # blank (or not a number)
                           n_cardio <= 0,   "zero",        # recorded as 0 cardiologists
                           default = "ok")]
-cat("[Step 7] Cardiologist join results (admissions)\n"); print(adm[, .N, keyby = doc_status])
+cat("[Step 7] Cardiologist count status (admissions)\n"); print(adm[, .N, keyby = doc_status])
 
 ## List for the data office (number of affected admissions per facility-year)
 ## order(): return the sort order (-N for largest count first)
@@ -463,7 +491,7 @@ print(adm[!is.na(CL_mean), .(cor_CL_mean_w = cor(CL_mean, w_i), cor_CL_sum_w = c
 
 out <- adm[, .(adm_key, fac_id, pt_id, adm_date, dis_date, los_days, w_i,
                win_start, win_end, census_sum, self_days, census_sum_excl,
-               fy, n_cardio, doc_status,
+               fy, n_cardio, n_beds, doc_status,
                CL_mean, CL_mean_fac, CL_mean_year, CL_mean_within, CL_mean_within_z,
                CL_sum,  CL_sum_fac,  CL_sum_year,  CL_sum_within,  CL_sum_within_z,
                incomplete_days, flag_incomplete)]
@@ -479,7 +507,7 @@ cat(sprintf("\nSaved: %s (%d rows) / %s (%d rows) / %s (%d rows)\n",
 ## -----------------------------------------------------------------------------
 ## cohort[, adm_key := paste(fac_id, pt_id, to_idate(adm_date), sep = "_")]  # normalise the date format before building the key
 ## cohort <- out[, .(adm_key, w_i, n_cardio, doc_status, CL_mean, CL_sum, flag_incomplete)][cohort, on = "adm_key"]
-## cohort[, .N, keyby = doc_status]           # record how many failed to join (NA) and how many have cardiologist issues
+## cohort[, .N, keyby = doc_status]           # record how many did not match a census row (NA) and how many have a missing/zero cardiologist count
 ## cohort <- cohort[doc_status == "ok"]       # drop facility-years without a usable cardiologist count
 ## decompose_wb(cohort, "CL_mean")            # main exposure: CL_mean_within_z
 ## decompose_wb(cohort, "CL_sum")             # sensitivity: CL_sum_within_z (also a version with w_i as a covariate)
